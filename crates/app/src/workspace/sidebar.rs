@@ -56,7 +56,7 @@ pub(super) use favorites::favorite_tiles;
 pub(super) use layout::{SectionRuns, TABS_GIVE_WAY, scrolling};
 pub(super) use menu::{MenuFor, SidebarMenu, file_menu};
 pub(super) use sections::{section_hidden, section_menu};
-pub(super) use tabs::tab_layout_button;
+pub(super) use tabs::{tab_icon, tab_layout_button};
 pub(super) use tiles::TILE_LIFT;
 pub(super) use tree::place_default_name;
 
@@ -263,6 +263,8 @@ pub(super) struct TabRow {
     pub(super) titles: Vec<SharedString>,
     /// The page over the active pane, whose icon the tab shows instead of a folder's.
     pub(super) page: Option<Icon>,
+    /// Each pane's folder, whose own icon (#274) the tab shows (#1176); none under a page.
+    pub(super) folders: Vec<Option<PathBuf>>,
     pub(super) pinned: bool,
     /// The side of a split tab that has the keyboard.
     pub(super) active_pane: usize,
@@ -915,12 +917,23 @@ impl Workspace {
             {
                 *only = name.to_owned().into();
             }
+            let folders = tab
+                .panes
+                .iter()
+                .zip(&pages)
+                .map(|(p, page)| {
+                    page.is_none()
+                        .then(|| p.view.read(cx).current_path().map(Path::to_path_buf))
+                        .flatten()
+                })
+                .collect();
             rows.push(TabRow {
                 id: tab.id,
                 page: pages
                     .get(tab.active_pane)
                     .and_then(Option::as_ref)
                     .map(|&(_, icon)| icon),
+                folders,
                 tip: Self::tip_of(tab, &pages, cx),
                 titles,
                 pinned: tab.pinned,
@@ -1123,6 +1136,7 @@ mod tab_row_tests {
                 .map(|t| SharedString::from((*t).to_owned()))
                 .collect(),
             page: None,
+            folders: Vec::new(),
             pinned,
             active_pane: 0,
             tip: tip.map(str::to_owned),

@@ -398,6 +398,62 @@ fn the_collapsed_sidebar_shows_a_favorites_custom_icon(cx: &mut TestAppContext) 
     }
 }
 
+/// #1176: a tab on a folder with a custom icon (#274) shows that icon, as the folder's favorite
+/// tile does, instead of the plain folder; a tab on a folder without one keeps the plain folder.
+#[gpui::test]
+fn a_tab_shows_its_folders_custom_icon(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\w",
+        vec![Entry::new("a", EntryKind::Dir, 0, None, 0x11), dir("b")],
+    );
+    fs.insert_dir(p("a"), vec![file("x.txt", 1)]);
+    fs.insert_dir(p("b"), vec![file("y.txt", 1)]);
+    let mut ini = vec![0xFF, 0xFE];
+    ini.extend(
+        "[.ShellClassInfo]\r\nIconResource=cover.ico,0\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    fs.set_content(r"C:\w\a\desktop.ini", ini);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\w\b");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\w\b"));
+    // `a` is no favorite, and no list shows it: only its tab can ask for its icon.
+    change(cx, |st| st.favorites = Some(vec![p("b")]));
+    ws.update_in(cx, |ws, window, cx| {
+        let at = ws.tab_views().count();
+        ws.open_tab(p("a"), at, false, window, cx);
+    });
+    let scale = cx.update(|window, _| window.scale_factor());
+    let tab_px = crate::media::icon_source_px(f32::from(crate::theme::icon()), scale);
+    let cover = PathBuf::from(r"C:\w\a\cover.ico");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cx.debug_bounds("tab-icon-1").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the tab never drew a's own icon: {:?}",
+            shell.resource_icons.lock()
+        );
+        refresh(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        shell
+            .resource_icons
+            .lock()
+            .iter()
+            .any(|(file, _, px)| *file == cover && *px == tab_px),
+        "asked for at the size the tab draws it, {tab_px}: {:?}",
+        shell.resource_icons.lock()
+    );
+    assert!(
+        cx.debug_bounds("tab-icon-0").is_none(),
+        "b's tab keeps the plain folder"
+    );
+}
+
 /// Ejecting a USB drive from its card on Home: when the drive is in use the notice says so on
 /// Home itself, which covers the folder's list where notices otherwise show. It offers Retry, by
 /// Arke again, and "Eject with Windows", by the shell's own eject, which asks Windows whether to

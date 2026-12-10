@@ -17,7 +17,36 @@ use crate::settings::SettingsStore;
 use crate::theme;
 use crate::workspace::{DraggedTab, TooltipBelowExt as _, Workspace};
 
+/// A tab's folder icon: the folder's own (#274), as its favorite tile shows it, when it has one
+/// (#1176); else the plain folder. `selector` names the own icon for tests.
+pub(in crate::workspace) fn tab_icon(
+    custom: Option<std::sync::Arc<gpui::RenderImage>>,
+    selector: String,
+) -> AnyElement {
+    match custom {
+        Some(image) => gpui::img(image)
+            .debug_selector(move || selector)
+            .size(theme::icon())
+            .flex_none()
+            .object_fit(gpui::ObjectFit::Contain)
+            .into_any_element(),
+        None => kind_icon(FileKind::Folder, theme::icon()),
+    }
+}
+
 impl Sidebar {
+    /// The own icons of `tab`'s folders, one per pane (`None` for a pane with none, or under a
+    /// page), asked of the media cache each frame the tab draws, so it keeps them.
+    pub(in crate::workspace) fn tab_icons(
+        &self,
+        tab: &super::TabRow,
+        cx: &mut Context<Self>,
+    ) -> Vec<Option<std::sync::Arc<gpui::RenderImage>>> {
+        let paths: Vec<Option<&std::path::Path>> =
+            tab.folders.iter().map(Option::as_deref).collect();
+        self.folder_icons(&paths, theme::icon(), cx)
+    }
+
     /// The active tab is scrolled into view in the vertical tab list each time it changes (opened,
     /// switched to with keys), and again when the list changes height. Only as far as needed: a
     /// tab already in view stays where it is. Uses last frame's layout, like the tab strip on top.
@@ -120,11 +149,13 @@ impl Sidebar {
         ix: usize,
         active_pane: Option<usize>,
         titles: Vec<SharedString>,
+        icons: Vec<Option<std::sync::Arc<gpui::RenderImage>>>,
     ) -> Vec<AnyElement> {
         titles
             .into_iter()
+            .zip(icons.into_iter().chain(std::iter::repeat(None)))
             .enumerate()
-            .map(|(pane, title)| {
+            .map(|(pane, (title, custom))| {
                 div()
                     .id(("tab-half", ix * 2 + pane))
                     .flex_1()
@@ -136,7 +167,7 @@ impl Sidebar {
                     .gap(theme::s_6())
                     .rounded(theme::r_4())
                     .when(active_pane == Some(pane), |d| d.bg(theme::signal_wash()))
-                    .child(kind_icon(FileKind::Folder, theme::icon()))
+                    .child(tab_icon(custom, format!("tab-icon-{ix}-{pane}")))
                     .child(div().min_w_0().truncate().child(title))
                     .on_click(self.on_window(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -328,8 +359,9 @@ impl Sidebar {
                 cx.new(|_| dragged.clone())
             },
         );
+        let icons = self.tab_icons(tab, cx);
         let row = if split {
-            row.children(self.tab_halves(ix, active.then_some(tab.active_pane), titles))
+            row.children(self.tab_halves(ix, active.then_some(tab.active_pane), titles, icons))
         } else {
             let title = titles.into_iter().next().unwrap_or_default();
             // Home, Settings and Recycle Bin use their own page icon.
@@ -340,7 +372,10 @@ impl Sidebar {
                     .flex_none()
                     .text_color(theme::text_muted())
                     .into_any_element(),
-                None => kind_icon(FileKind::Folder, theme::icon()),
+                None => tab_icon(
+                    icons.into_iter().nth(tab.active_pane).flatten(),
+                    format!("tab-icon-{ix}"),
+                ),
             };
             // A pinned tab being renamed: the title is the box it is typed in.
             let title = match self.tab_rename_input(tab.id) {
