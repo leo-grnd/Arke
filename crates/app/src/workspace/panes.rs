@@ -155,8 +155,15 @@ impl Workspace {
     /// with its own search box; it spans both panes of a split, so splitting doesn't move it.
     /// With the tabs in the title bar the window draws the title row (`title_bar.rs`), and the
     /// search is in each pane's path box.
-    pub(super) fn render_panes(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_panes(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let title_row = (!Self::tabs_in_title(cx)).then(|| {
+            // The active side of a split tab shows Home: Home's title row, as over a whole tab.
+            if let Some(bar) = self
+                .home_here()
+                .and_then(|page| Self::render_home_bar(page, window, cx))
+            {
+                return bar;
+            }
             let view = self.active_view().clone();
             let title = self.title_layout.clone();
             let row = view.update(cx, |e, cx| e.render_title_row(&title, window, cx));
@@ -186,7 +193,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_pane_area(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane_area(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = &self.tabs[self.active];
         // While the layout editor is open a split tab shows both panes, the other one faded
         // (`edit_layout.rs`): one pane bar is arranged for both, and both draw it.
@@ -238,11 +245,11 @@ impl Workspace {
             .render(hit, pill);
         let gutter = div().relative().w(px(0.)).h_full().child(handle);
         // The divider's ratio applies to what the shared preview leaves. The right pane's box runs
-        // on under the preview, and the preview sits on top of it.
-        let reserve = self
-            .shared_preview
-            .map_or(px(0.), crate::explorer::SharedPreview::reserve);
-        let shared = self.shared_preview.and_then(|shared| {
+        // on under the preview, and the preview sits on top of it. A side showing Home has no
+        // selection to preview.
+        let shared_preview = self.shared_preview.filter(|_| self.home_here().is_none());
+        let reserve = shared_preview.map_or(px(0.), crate::explorer::SharedPreview::reserve);
+        let shared = shared_preview.and_then(|shared| {
             let host = tab.view().clone();
             let preview = host.update(cx, |e, cx| e.render_shared_preview(window, cx))?;
             Some(
@@ -255,6 +262,7 @@ impl Workspace {
                     .child(preview),
             )
         });
+        let left = self.render_pane_slot(0, window, cx);
         div()
             .relative()
             .flex()
@@ -266,19 +274,43 @@ impl Workspace {
                     .h_full()
                     .w((self.panes_width_hint() - reserve) * tab.ratio)
                     .flex_none()
-                    .child(tab.panes[0].view.clone()),
+                    .child(left),
             )
             .child(gutter)
-            .child(self.render_split_right(tab, window))
+            .child(self.render_split_right(tab, window, cx))
             .children(shared)
             .into_any_element()
     }
 
+    /// What side `ix` of the active split tab shows: Home when that side opened it (#1031),
+    /// otherwise its folder.
+    fn render_pane_slot(
+        &self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let side = &self.tabs[self.active].panes[ix].view;
+        match self.home_of(side.entity_id()) {
+            Some(home) => self.render_home_pane(home, side, ix, window, cx),
+            None => side.clone().into_any_element(),
+        }
+    }
+
     /// The right pane of a split tab. Just split, it slides in from the right as it fades in,
     /// already laid out (the left pane has its new width at once) and taking clicks.
-    fn render_split_right(&self, tab: &Tab, window: &Window) -> gpui::Div {
+    fn render_split_right(
+        &self,
+        tab: &Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let right = &tab.panes[1].view;
-        let pane = div().h_full().flex_1().min_w_0().child(right.clone());
+        let pane = div()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .child(self.render_pane_slot(1, window, cx));
         if self.split_cue.0 == Some(right.entity_id()) {
             let ease = crate::motion::ease_out;
             self.split_cue
