@@ -31,9 +31,11 @@ pub(crate) struct Pinned {
 
 /// What a sync root is called: its folder's own name (#801), so a folder named `工作專案` synced
 /// by Synology Drive isn't shown as "Synology Drive" and OneDrive's "OneDrive - Contoso" stays.
-/// The provider's display name only stands in for a root with no folder name (a drive root).
+/// The provider's display name stands in for a folder name that says nothing: none (a drive root),
+/// or only a number, as some providers number their library folders (`…\Nutstore\1`, #1228).
 pub(crate) fn root_label(display_name: &str, folder: String) -> String {
-    if folder.is_empty() {
+    let says_nothing = folder.is_empty() || folder.chars().all(|c| c.is_ascii_digit());
+    if says_nothing && !display_name.is_empty() {
         display_name.to_owned()
     } else {
         folder
@@ -121,6 +123,34 @@ mod tests {
         let roots = [root("SynologyDrive", &label, r"C:\Users\me\工作專案")];
         let pinned = [pin("Synology Drive", r"C:\Users\me\工作專案")];
         assert_eq!(labels(&pick(&roots, &pinned)), ["工作專案"]);
+    }
+
+    #[test]
+    fn a_root_whose_folder_is_a_number_is_named_after_its_provider() {
+        assert_eq!(root_label("坚果云", "1".into()), "坚果云");
+        assert_eq!(root_label("坚果云", "12".into()), "坚果云");
+        assert_eq!(
+            root_label("Synology Drive", "2024 照片".into()),
+            "2024 照片"
+        );
+        // With no display name to fall back on, the number is still better than nothing.
+        assert_eq!(root_label("", "1".into()), "1");
+    }
+
+    #[test]
+    fn a_numbered_root_pinned_as_itself_shows_the_provider_name() {
+        // As reported in #1228: the sync root and the pinned folder are the same `…\Nutstore\1`.
+        let label = root_label("坚果云", "1".into());
+        let roots = [root(
+            "Nutstore-mirror-root",
+            &label,
+            r"C:\Users\me\Nutstore\1",
+        )];
+        let pinned = [
+            pin("OneDrive", r"C:\Users\me\OneDrive"),
+            pin("坚果云", r"C:\Users\me\Nutstore\1"),
+        ];
+        assert_eq!(labels(&pick(&roots, &pinned)), ["坚果云"]);
     }
 
     #[test]
