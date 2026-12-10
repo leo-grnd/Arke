@@ -251,6 +251,54 @@ fn split_panes_copy_to_the_other_side_and_switch_with_tab(cx: &mut TestAppContex
     });
 }
 
+/// #1031: Home opened in one side of a split tab takes that side only. The other side's folder
+/// stays drawn and can be clicked, and Home stays on its side while the other one is active.
+#[gpui::test]
+fn home_in_a_split_tab_takes_only_its_side(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![dir("one"), dir("two")]);
+    fs.insert_many(r"C:\t\one", 1);
+    fs.insert_dir(r"C:\t\two", vec![file("other.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t\one");
+    let left = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &left, "load", loaded(r"C:\t\one"));
+    left.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
+    cx.run_until_parked();
+    let right = ws.update(cx, |ws, _| ws.pane_views()[1].clone());
+    right.update(cx, |e, cx| {
+        e.navigate(PathBuf::from(r"C:\t\two"), NavKind::New, cx);
+    });
+    wait_until(cx, &right, "load", loaded(r"C:\t\two"));
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert_eq!(ws.update(cx, |ws, _| ws.active_pane()), 0);
+
+    open_home(cx, false);
+    let home = rust_i18n::t!("home.title").into_owned();
+    let title = tab_names(cx).remove(0);
+    assert!(title.contains(&home) && title.contains("two"), "{title}");
+    let home_row = cx.debug_bounds("home-path-row").expect("Home is drawn");
+    let other = cx
+        .debug_bounds("name:other.txt")
+        .expect("the right side's folder is still drawn");
+    assert!(
+        home_row.right() <= other.left(),
+        "Home on the left, the folder on the right: {home_row:?} {other:?}"
+    );
+
+    // A click on the other side makes it the active one; Home stays on its side.
+    click_drawn(cx, "name:other.txt");
+    assert_eq!(ws.update(cx, |ws, _| ws.active_pane()), 1);
+    assert!(
+        cx.debug_bounds("home-path-row").is_some(),
+        "Home is still drawn on the left"
+    );
+    // And a click on Home makes its side the active one again.
+    click_drawn(cx, "home-path-row");
+    assert_eq!(ws.update(cx, |ws, _| ws.active_pane()), 0);
+    assert!(cx.debug_bounds("name:other.txt").is_some());
+}
+
 /// Ctrl+Shift+T reopens closed tabs in their old position; duplicate tab; close other tabs.
 #[gpui::test]
 fn reopen_duplicate_and_close_other_tabs(cx: &mut TestAppContext) {
