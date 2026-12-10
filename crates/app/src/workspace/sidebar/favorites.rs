@@ -427,18 +427,33 @@ impl Sidebar {
         size: Pixels,
         cx: &mut Context<Self>,
     ) -> Vec<Option<Arc<gpui::RenderImage>>> {
+        let paths: Vec<Option<&Path>> = favorites
+            .iter()
+            .map(|(path, ..)| Some(path.as_path()))
+            .collect();
+        self.folder_icons(&paths, size, cx)
+    }
+
+    /// The custom icons of the folders `paths` that have one, as [`Self::favorite_icons`] gets
+    /// them; `None` for the rest and for a missing path. The tabs ask for their folders' (#1176).
+    pub(in crate::workspace) fn folder_icons(
+        &self,
+        paths: &[Option<&Path>],
+        size: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Vec<Option<Arc<gpui::RenderImage>>> {
         let Some(view) = self.props.view.clone() else {
-            return vec![None; favorites.len()];
+            return vec![None; paths.len()];
         };
         let media = view.read(cx).media.clone();
         let px = self.favorite_icon_px(size);
         let keys: Vec<Option<crate::media::MediaKey>> = media.update(cx, |m, _| {
-            favorites
+            paths
                 .iter()
-                .map(|(path, ..)| {
+                .map(|path| {
                     // Drive roots have no desktop.ini of their own to show.
-                    (path.parent().is_some() && m.media_allowed(path))
-                        .then(|| crate::media::MediaKey::favorite_icon(path.clone(), px))
+                    path.filter(|path| path.parent().is_some() && m.media_allowed(path))
+                        .map(|path| crate::media::MediaKey::favorite_icon(path.to_path_buf(), px))
                 })
                 .collect()
         });
