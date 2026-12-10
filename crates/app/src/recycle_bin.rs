@@ -25,7 +25,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,7 +50,8 @@ use crate::assets::Icon;
 use crate::explorer::{
     ConfirmButton, ConfirmKeys, Cues, DragPreview, DraggedFiles, Explorer, MenuConfirm,
     MenuDismiss, MenuDown, MenuEnd, MenuHome, MenuLeft, MenuRight, MenuUp, RecycledDrag,
-    access_key_text, access_text, assign_access, confirm_keys, entry_visual, spawn_thread,
+    access_key_text, access_text, assign_access, confirm_keys, entry_visual, location_box,
+    spawn_thread,
 };
 use crate::media::MediaKey;
 use crate::op_center::OpCenter;
@@ -2086,19 +2087,7 @@ impl RecycleBin {
                             .truncate()
                             .child(SharedString::from(item.name.clone())),
                     )
-                    .when(wide, |d| {
-                        d.child(
-                            div()
-                                .w(theme::col_location())
-                                .flex_none()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                // Elide the start of long paths; the last folder is what matters.
-                                .text_ellipsis_start()
-                                .text_color(theme::text_muted())
-                                .child(SharedString::from(item.from.display().to_string())),
-                        )
-                    })
+                    .when(wide, |d| d.child(location_cell(&item.from)))
                     .child(
                         div()
                             .w(crate::prefs::modified_width())
@@ -2484,6 +2473,14 @@ fn row_entry(item: &RecycledItem) -> Entry {
     Entry::new(item.name.as_str(), kind, item.size, item.deleted, 0)
 }
 
+/// The Original location column's cell. A long path loses its middle, as search's Location
+/// column does (#625): cutting its start hid the drive the item came from (#1218).
+fn location_cell(from: &Path) -> gpui::Div {
+    location_box(theme::col_location())
+        .text_color(theme::text_muted())
+        .child(SharedString::from(from.display().to_string()))
+}
+
 fn item_a11y_label(item: &RecycledItem, deleted: &str, size: &str) -> String {
     let from = item.from.display().to_string();
     crate::a11y::item_label(&item.name, &[from.as_str(), deleted, size])
@@ -2583,6 +2580,24 @@ mod tests {
         ];
         assert_eq!(purge_tally(&origins, &failed), (2, 2));
         assert_eq!(purge_tally(&origins, &[]), (4, 0));
+    }
+
+    /// #1218: a long original location loses its middle, as search's Location column does (#625),
+    /// so the drive the item was deleted from and the folder it was in both stay readable.
+    #[test]
+    fn a_long_original_location_keeps_its_drive_and_its_last_folder() {
+        let from = Path::new(r"D:\Projects\a rather long folder name\another long one\photos");
+        let mut cell = location_cell(from);
+        let style = cell.style();
+        assert!(matches!(
+            style.text.text_overflow,
+            Some(gpui::TextOverflow::TruncateMiddle(_))
+        ));
+        assert!(matches!(
+            style.text.white_space,
+            Some(gpui::WhiteSpace::Nowrap)
+        ));
+        assert!(matches!(style.overflow.x, Some(gpui::Overflow::Hidden)));
     }
 
     /// #660: the first batch goes at once, so the page shows it; then a few a second, and what
