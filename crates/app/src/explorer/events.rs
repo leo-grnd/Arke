@@ -277,6 +277,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.keep_localized_names(&mut delta);
+        self.outdate_search_by(&delta);
         let back = self.selection_coming_back(&delta);
         // A merge is running: this one follows it, in order.
         if let Some(merge) = self

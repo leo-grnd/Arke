@@ -269,6 +269,46 @@ fn search_subfolders_and_open_location(cx: &mut TestAppContext) {
     });
 }
 
+/// #1216: a file made in the folder while its subfolder search is in use (a copy, here) is found
+/// by the next query. The walk held for the search never saw it, and later queries only filter
+/// that walk again.
+#[gpui::test]
+fn a_file_made_during_a_subfolder_search_is_found_by_the_next_query(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\proj", vec![dir("docs"), file("report.txt", 1)]);
+    fs.insert_dir(r"C:\proj\docs", vec![file("inner_report.md", 1)]);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::default(), r"C:\proj");
+    wait_until(cx, &view, "load", loaded(r"C:\proj"));
+    cx.dispatch_action(FocusSearch);
+    cx.simulate_input("report");
+    wait_until(cx, &view, "search results", |v| final_hits(v).len() == 2);
+
+    // A copy made in the folder: the watcher reports it, and the folder's list takes it in.
+    let here = Path::new(r"C:\proj");
+    fs.add_entry(
+        here,
+        Entry::new("report - Copy.txt", EntryKind::File, 1, None, 0),
+    );
+    fs.emit_changed(here, &["report - Copy.txt"]);
+    wait_until(cx, &view, "the copy listed", |v| {
+        v.model
+            .as_ref()
+            .is_some_and(|m| m.index_of("report - Copy.txt").is_some())
+    });
+
+    // The next query finds it beside the others.
+    cx.simulate_keystrokes("backspace");
+    wait_until(cx, &view, "the copy found", |v| {
+        final_hits(v).contains(&"report - Copy.txt".to_owned())
+    });
+    let mut found = view.update(cx, |v, _| final_hits(v));
+    found.sort();
+    assert_eq!(
+        found,
+        [r"docs\inner_report.md", "report - Copy.txt", "report.txt"]
+    );
+}
+
 /// With a permanently hung subfolder, search still streams the results found so far and the UI
 /// stays responsive.
 #[gpui::test]
