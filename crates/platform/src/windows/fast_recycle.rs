@@ -76,6 +76,59 @@ pub fn enabled() -> bool {
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
+const FILE_ATTRIBUTE_PINNED: u32 = 0x8_0000;
+const FILE_ATTRIBUTE_UNPINNED: u32 = 0x10_0000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+
+/// What a sync client sets on the items it manages: online only, kept on this device, or not
+/// filled in yet. Unlike the reparse point, Windows doesn't hide these from a process it disguises
+/// placeholders for, as it may for Arke (#319).
+const CLOUD_ATTRIBUTES: u32 = FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_PINNED
+    | FILE_ATTRIBUTE_UNPINNED
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+/// Whether an item stays with the engine for what it is: a link, or an item of a cloud sync
+/// client, by its attributes or, when they don't tell, by being in a sync root
+/// (`in_sync_root`, only asked then). The engine knows what each of them needs; a placeholder
+/// renamed out of its sync root into the bin is downloaded first (#1213).
+fn left_to_engine(attributes: u32, in_sync_root: impl FnOnce() -> bool) -> bool {
+    attributes & (FILE_ATTRIBUTE_REPARSE_POINT | CLOUD_ATTRIBUTES) != 0 || in_sync_root()
+}
+
+/// Whether [`Batch::recycle`] leaves `path` to the engine for what it is ([`left_to_engine`]);
+/// links, junctions and cloud items, which the engine knows what to do with.
+fn link_or_cloud(
+    sync_roots: &mut std::collections::HashMap<PathBuf, bool>,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> bool {
+    let left = left_to_engine(meta.file_attributes(), || {
+        in_sync_root(sync_roots, path, meta.is_dir())
+    });
+    if left {
+        declined(|| format!("{}: a link or a cloud item", path.display()));
+    }
+    left
+}
+
+/// Whether `path` is in a Cloud Files sync root, or (a folder) is one. The sync root registration
+/// is looked up once per folder in `known`: a delete's items mostly share one.
+fn in_sync_root(
+    known: &mut std::collections::HashMap<PathBuf, bool>,
+    path: &Path,
+    is_dir: bool,
+) -> bool {
+    let mut ask = |dir: &Path| {
+        *known
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| crate::windows::cloud::in_sync_root(dir))
+    };
+    path.parent().is_some_and(&mut ask) || (is_dir && ask(path))
+}
 
 /// `$I` layout version written and accepted.
 pub(crate) const VERSION: i64 = 2;
@@ -136,6 +189,8 @@ pub(crate) struct Batch {
     drives: std::collections::HashMap<PathBuf, Option<Drive>>,
     /// Items moved, and whether each was a folder, for Explorer's change notifications.
     moved: Vec<(PathBuf, bool)>,
+    /// Per folder asked about, whether it is in a Cloud Files sync root ([`in_sync_root`]).
+    sync_roots: std::collections::HashMap<PathBuf, bool>,
     /// The progress of the delete, whose Cancel ends a wait for a bin to be counted.
     progress: Option<std::sync::Arc<crate::types::OpProgress>>,
 }
@@ -206,10 +261,8 @@ impl Batch {
             declined(|| format!("{}: metadata unreadable", path.display()));
             return Outcome::UNMEASURED;
         };
-        // Links, junctions and cloud placeholders (OneDrive and the like keep a reparse point on
-        // every item they sync) stay with the engine, which knows what each of them needs.
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            declined(|| format!("{}: reparse point", path.display()));
+        // Before a folder is walked: listing a cloud folder can make its client fill it in.
+        if link_or_cloud(&mut self.sync_roots, path, &meta) {
             return Outcome::UNMEASURED;
         }
         let size = if meta.is_dir() {
@@ -867,8 +920,9 @@ impl Limits {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
-        // Links and cloud placeholders: what the engine does with them doesn't depend on this.
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // Links and cloud items: what the engine does with them doesn't depend on this. Their
+        // attributes only; a cloud folder that looks plain is measured from listings as before.
+        if left_to_engine(meta.file_attributes(), || false) {
             return false;
         }
         if meta.is_dir() {
@@ -1765,6 +1819,50 @@ mod tests {
         fs::rename(&bin, root.join(r"bin\gone")).unwrap();
     }
 
+    /// #1213: what a sync client manages stays with the engine, also where Windows hides the
+    /// reparse point from Arke (#319): an online-only file, one kept on this device, a folder not
+    /// filled in yet, and anything in a sync root that looks like a plain item.
+    #[test]
+    fn cloud_items_are_left_to_the_engine_even_without_a_reparse_point() {
+        const FILE: u32 = 0x20;
+        let outside = || false;
+        assert!(!left_to_engine(FILE, outside), "a plain file");
+        assert!(
+            !left_to_engine(FILE_ATTRIBUTE_DIRECTORY, outside),
+            "a plain folder"
+        );
+        assert!(
+            left_to_engine(FILE | FILE_ATTRIBUTE_REPARSE_POINT, outside),
+            "a link, or a placeholder that shows its reparse point"
+        );
+        for (attributes, what) in [
+            (
+                FILE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_UNPINNED,
+                "online-only file",
+            ),
+            (FILE | FILE_ATTRIBUTE_OFFLINE, "offline file"),
+            (FILE | FILE_ATTRIBUTE_PINNED, "file kept on this device"),
+            (
+                FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_RECALL_ON_OPEN,
+                "folder not filled in yet",
+            ),
+        ] {
+            assert!(left_to_engine(attributes, outside), "{what}");
+        }
+        assert!(
+            left_to_engine(FILE, || true),
+            "a plain-looking item in a sync root"
+        );
+
+        // The sync root is only looked up when the attributes don't already tell.
+        let asked = std::cell::Cell::new(false);
+        assert!(left_to_engine(FILE | FILE_ATTRIBUTE_OFFLINE, || {
+            asked.set(true);
+            false
+        }));
+        assert!(!asked.get(), "no lookup for an item the attributes settle");
+    }
+
     #[test]
     fn a_bin_belongs_to_its_user_or_to_windows() {
         let me = "S-1-5-21-1-2-3-1001";
@@ -2468,6 +2566,42 @@ mod tests {
         );
         let _ = fs::remove_dir(folder.join("linked"));
         let _ = fs::remove_dir(&alone);
+    }
+
+    /// #1213: a file marked offline, as a sync client marks one whose content is in the cloud, is
+    /// left to the engine and stays where it is, though it shows no reparse point to go by.
+    #[test]
+    #[ignore = "uses the real Recycle Bin (only this test's own temp items, purged at the end)"]
+    fn an_offline_file_is_left_to_the_engine() {
+        let sb = Sandbox::new("offline");
+        let file = sb.file("cloud.txt", "x");
+        let marked = std::process::Command::new("attrib")
+            .arg("+O")
+            .arg(&file)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(marked, "attrib +O");
+        let attributes = fs::symlink_metadata(&file).unwrap().file_attributes();
+        assert_ne!(attributes & FILE_ATTRIBUTE_OFFLINE, 0, "{attributes:#x}");
+        assert_eq!(
+            attributes & FILE_ATTRIBUTE_REPARSE_POINT,
+            0,
+            "{attributes:#x}"
+        );
+
+        let moved = recycle(&file);
+        purge(&recycled_from(&sb.0));
+        assert_eq!(moved, None, "left to the engine");
+        assert!(file.exists(), "still in place");
+        let declines = test_support::declines();
+        assert!(
+            declines
+                .iter()
+                .any(|why| why.contains("cloud.txt") && why.contains("a cloud item")),
+            "left for being a cloud item, not for another reason: {declines:#?}"
+        );
     }
 
     /// Sizes Windows records for files with an alternate data stream, and hidden and system
