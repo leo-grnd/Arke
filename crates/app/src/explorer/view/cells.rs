@@ -402,7 +402,7 @@ pub(super) fn video_badge(
     let frame_size = frame.size(0);
     let (w, h) = (frame_size.width.0 as f32, frame_size.height.0 as f32);
     // Small and medium icons have no room for it beside the picture's own content.
-    if is_system_icon_image(frame_size.width.0, icon, scale)
+    if is_system_icon_image(frame_size.width.0, frame_size.height.0, icon, scale)
         || h <= 0.
         || side < theme::scaled_px(72.)
     {
@@ -445,12 +445,13 @@ pub(crate) fn lists_shares(dir: Option<&Path>) -> bool {
     dir.and_then(arke_core::net::share_server).is_some()
 }
 
-/// Whether a picture `width` pixels wide is a system icon, which is asked for at the physical size
+/// Whether a `width` x `height` picture is a system icon, which is asked for at the physical size
 /// the kind icon is drawn at ([`crate::media::icon_source_px`]), rather than a thumbnail, which
-/// is decoded at a bigger one.
-pub(super) fn is_system_icon_image(width: i32, icon_size: Pixels, scale: f32) -> bool {
-    u32::try_from(width)
-        .is_ok_and(|w| w <= crate::media::icon_source_px(f32::from(icon_size), scale))
+/// is decoded at a bigger one. By its longest side: a thumbnail is decoded to fit that, so a
+/// portrait one is narrow and its width alone made it look like an icon (#1265).
+pub(super) fn is_system_icon_image(width: i32, height: i32, icon_size: Pixels, scale: f32) -> bool {
+    u32::try_from(width.max(height))
+        .is_ok_and(|side| side <= crate::media::icon_source_px(f32::from(icon_size), scale))
 }
 
 fn plain_visual(
@@ -464,7 +465,8 @@ fn plain_visual(
         // System icons are squares asked for at the size they are drawn at (the icon size on a
         // display scaled by `scale`) and keep icon size; thumbnails are decoded bigger and fill
         // the image area.
-        let size = if is_system_icon_image(image.size(0).width.0, icon_size, scale) {
+        let frame = image.size(0);
+        let size = if is_system_icon_image(frame.width.0, frame.height.0, icon_size, scale) {
             icon_size
         } else {
             image_size
@@ -694,13 +696,25 @@ mod icon_image_tests {
     #[test]
     fn system_icons_are_told_from_thumbnails_by_the_size_they_were_asked_at() {
         // A 64 px tile icon at 150% is a 96 px picture; the thumbnail beside it is 192.
-        assert!(is_system_icon_image(96, px(64.), 1.5));
-        assert!(!is_system_icon_image(192, px(64.), 1.5));
+        assert!(is_system_icon_image(96, 96, px(64.), 1.5));
+        assert!(!is_system_icon_image(192, 192, px(64.), 1.5));
         // At 100% the same icon is 64 px.
-        assert!(is_system_icon_image(64, px(64.), 1.));
-        assert!(!is_system_icon_image(96, px(64.), 1.));
+        assert!(is_system_icon_image(64, 64, px(64.), 1.));
+        assert!(!is_system_icon_image(96, 96, px(64.), 1.));
         // The largest icon frame is the limit.
-        assert!(is_system_icon_image(256, px(160.), 2.));
-        assert!(!is_system_icon_image(-1, px(64.), 1.));
+        assert!(is_system_icon_image(256, 256, px(160.), 2.));
+        assert!(!is_system_icon_image(-1, -1, px(64.), 1.));
+    }
+
+    /// #1265: a thumbnail is decoded to fit its longest side, so a portrait one is narrow. It is
+    /// still a thumbnail, and fills the image area like a landscape one.
+    #[test]
+    fn a_portrait_thumbnail_is_no_system_icon() {
+        // 419x858 decoded at 128 is 63x128; the 64 px icon at 125% is asked at 80.
+        assert!(!is_system_icon_image(63, 128, px(64.), 1.25));
+        // A 9:16 phone photo at 100%, Large: 108x192 against a 64 px icon.
+        assert!(!is_system_icon_image(108, 192, px(64.), 1.));
+        // The landscape one beside it was never in doubt.
+        assert!(!is_system_icon_image(128, 63, px(64.), 1.25));
     }
 }
