@@ -784,6 +784,8 @@ impl Explorer {
     }
 
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
+        // Listed anew, the folder may have items the subfolder search's walk didn't see (#1216).
+        self.search.outdate();
         // Navigation in flight: resend it (e.g. when toggling hidden files) instead of refreshing
         // the old folder.
         if let Some((path, kind, select)) = self

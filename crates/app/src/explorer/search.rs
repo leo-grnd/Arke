@@ -79,6 +79,13 @@ impl Search {
         self.cursor = None;
         self.global = false;
     }
+
+    /// The folder searched has items the walk didn't see: the next query walks again, as Refresh
+    /// does. A new query otherwise only filters the walk again (`Explorer::update_search`), so an
+    /// item made since (a copy) never showed (#1216).
+    pub(super) fn outdate(&mut self) {
+        self.root = None;
+    }
 }
 
 impl Explorer {
@@ -255,6 +262,24 @@ impl Explorer {
             results.hits = Arc::new(kept);
         }
         results
+    }
+
+    /// Items `delta` brings that the folder shown didn't have outdate the subfolder search's walk
+    /// ([`Search::outdate`]). Items it already lists don't, so a file being written doesn't cost
+    /// a walk at each keystroke.
+    pub(super) fn outdate_search_by(&mut self, delta: &arke_core::Delta) {
+        if self.search.root.is_none() {
+            return;
+        }
+        let new = self.model.as_ref().is_some_and(|model| {
+            delta
+                .upserts
+                .iter()
+                .any(|entry| model.index_of(&entry.name).is_none())
+        });
+        if new {
+            self.search.outdate();
+        }
     }
 
     /// Items an operation deleted or moved away leave the search results now, and stay out of
