@@ -859,6 +859,47 @@ mod tests {
         assert!(locked.exists());
     }
 
+    /// #1218: a folder inside that can't be listed is reported as access denied, the reason
+    /// "Continue as administrator" is offered for, not as the system's text alone.
+    #[test]
+    fn a_folder_that_cant_be_listed_is_reported_as_access_denied() {
+        let sb = Sandbox::new("unlisted");
+        sb.file(r"t\free.txt", "f");
+        sb.file(r"t\shut\inside.txt", "i");
+        let shut = sb.0.join(r"t\shut");
+        let icacls = |args: &[&str]| {
+            Command::new("icacls")
+                .arg(&shut)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        // Everyone may not list it; the owner can still take that back.
+        assert!(
+            icacls(&["/deny", "*S-1-1-0:(RD)"]),
+            "failed to deny listing"
+        );
+        let result = purge(&[sb.0.join("t")], &OpProgress::default());
+        assert!(
+            icacls(&["/remove:d", "*S-1-1-0"]),
+            "failed to allow listing again"
+        );
+        let error = result.unwrap_err();
+        let PlatformError::Items { failed } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].path, shut);
+        assert_eq!(
+            failed[0].reason,
+            arke_core::failure::FailReason::AccessDenied
+        );
+        assert!(!sb.0.join(r"t\free.txt").exists());
+        assert!(shut.join("inside.txt").exists());
+    }
+
     /// A Recycle Bin-like folder in the sandbox (`$Recycle.Bin\<SID>`); never the real bin.
     fn fake_bin(sb: &Sandbox) -> PathBuf {
         fake_bin_in(&sb.0)

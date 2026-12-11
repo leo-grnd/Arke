@@ -495,7 +495,7 @@ impl Slot {
             }
             issued => issued,
         };
-        issued.map_err(io::Error::from)
+        issued.map_err(|err| io_error(&err))
     }
 
     /// Issues the next read; it completes to the port.
@@ -899,7 +899,7 @@ pub(crate) fn read_dir(dir: &Path) -> Option<io::Result<crate::fs::DirIter>> {
             // Nothing matched, as for the root of an empty drive (which has no `.`): std lists
             // that as empty too.
             FindFailure::Empty => Some(Ok(Box::new(std::iter::empty()))),
-            FindFailure::Error => Some(Err(err.into())),
+            FindFailure::Error => Some(Err(io_error(&err))),
             FindFailure::Unsupported => {
                 log::info!(
                     "{volume} doesn't take large directory fetches ({err}), listing it like std"
@@ -951,6 +951,13 @@ const fn win32_code(err: &windows::core::Error) -> u32 {
     } else {
         hr
     }
+}
+
+/// `err` as std reports the same failure: with its Win32 code (5, not `0x80070005`), so it has a
+/// kind (`PermissionDenied`, `NotFound`) and reads as the same reason (#1218). windows-rs's own
+/// conversion keeps the HRESULT, which std knows no kind for.
+fn io_error(err: &windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(win32_code(err).cast_signed())
 }
 
 /// Volumes (`x:` or `\\server\share`, lowercase) whose listings go through std: they rejected
@@ -1017,7 +1024,7 @@ impl Iterator for FindEntries {
                 if let Err(err) = unsafe { FindNextFileW(find.0, &raw mut data) } {
                     self.find = None;
                     return (err.code() != ERROR_NO_MORE_FILES.to_hresult())
-                        .then(|| Err(err.into()));
+                        .then(|| Err(io_error(&err)));
                 }
                 data
             };
@@ -1124,7 +1131,8 @@ pub(crate) fn scan_sizes(dir: &Path, each: &mut dyn FnMut(SizeItem)) -> io::Resu
             None,
             FIND_FIRST_EX_LARGE_FETCH,
         )
-    }?;
+    }
+    .map_err(|err| io_error(&err))?;
     let find = Find(find);
     loop {
         each(size_item(&data));
@@ -1133,7 +1141,7 @@ pub(crate) fn scan_sizes(dir: &Path, each: &mut dyn FnMut(SizeItem)) -> io::Resu
             return if err.code() == ERROR_NO_MORE_FILES.to_hresult() {
                 Ok(())
             } else {
-                Err(err.into())
+                Err(io_error(&err))
             };
         }
     }
@@ -1244,6 +1252,52 @@ mod tests {
         assert_eq!(read_dir(&dir.join("empty")).unwrap().unwrap().count(), 0);
         assert!(read_dir(&dir.join("missing")).unwrap().is_err());
         let _ = std::fs::remove_dir(dir.join("link"));
+    }
+
+    /// #1218: a folder that can't be listed fails as std's listing does, with the plain Win32
+    /// error, so "access denied" reads as such (its kind, its reason) and a missing folder is
+    /// `NotFound`. windows-rs's own conversion kept the HRESULT (0x80070005), which has no kind,
+    /// so a denied folder inside a Recycle Bin item was reported with the system's text alone.
+    #[test]
+    fn a_folder_that_cant_be_listed_fails_as_std_does() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let missing = tmp_dir.path().join("missing");
+        let ours = read_dir(&missing).unwrap().err().unwrap();
+        let theirs = std::fs::read_dir(&missing).err().unwrap();
+        assert_eq!(ours.kind(), io::ErrorKind::NotFound);
+        assert_eq!(ours.raw_os_error(), theirs.raw_os_error());
+
+        let denied = tmp_dir.path().join("denied");
+        std::fs::create_dir(&denied).unwrap();
+        std::fs::write(denied.join("a.txt"), b"a").unwrap();
+        let icacls = |args: &[&str]| {
+            std::process::Command::new("icacls")
+                .arg(&denied)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        // Everyone may not list it; the owner can still take that back.
+        assert!(
+            icacls(&["/deny", "*S-1-1-0:(RD)"]),
+            "failed to deny listing"
+        );
+        let listed = read_dir(&denied).unwrap().err();
+        let sized = scan_sizes(&denied, &mut |_| {}).err();
+        assert!(
+            icacls(&["/remove:d", "*S-1-1-0"]),
+            "failed to allow listing again"
+        );
+        let ours = listed.unwrap();
+        assert_eq!(ours.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(ours.raw_os_error(), Some(5));
+        assert_eq!(
+            crate::failure::from_io(&ours),
+            crate::failure::FailReason::AccessDenied
+        );
+        assert_eq!(sized.unwrap().kind(), io::ErrorKind::PermissionDenied);
     }
 
     /// A path with a NUL in it is refused, as std refuses it, instead of listing what comes

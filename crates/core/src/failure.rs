@@ -157,11 +157,12 @@ pub const fn from_hresult(hr: i32) -> FailReason {
     }
 }
 
-/// Reason for an I/O error.
+/// Reason for an I/O error. One made from a windows-rs error has the HRESULT (`0x80070005`) as
+/// its OS code, which reads as the Win32 code inside it (#1218).
 #[must_use]
 pub fn from_io(e: &std::io::Error) -> FailReason {
     if let Some(code) = e.raw_os_error() {
-        return from_win32(code.cast_unsigned());
+        return from_win32(crate::net::win32_code(code).cast_unsigned());
     }
     match e.kind() {
         std::io::ErrorKind::NotFound => FailReason::Gone,
@@ -215,6 +216,11 @@ mod tests {
             assert_eq!(from_win32(code), reason, "code {code}");
             let hr = (0x8007_0000 | code).cast_signed();
             assert_eq!(from_hresult(hr), reason, "HRESULT {hr:#x}");
+            // An I/O error made from a windows-rs error carries the HRESULT as its OS code
+            // (#1218).
+            let io = |code| std::io::Error::from_raw_os_error(code);
+            assert_eq!(from_io(&io(code.cast_signed())), reason, "os error {code}");
+            assert_eq!(from_io(&io(hr)), reason, "os error {hr:#x}");
         }
     }
 
